@@ -265,10 +265,11 @@
   let clock = 0;
   let frameDt = 1 / 60;
 
-  // flare pulse: gentle, then a full flare roughly every 9.5s
+  // flare pulse: gentle, then a full flare roughly every 9.5s,
+  // timed to peak while the fish is broadside (t = 3, 12.5, 22, ...)
   function flareAt(t) {
     const c = ((t % 9.5) + 9.5) % 9.5;
-    return Math.exp(-Math.pow((c - 7.2) / 0.72, 2));
+    return Math.exp(-Math.pow((c - 3.0) / 0.72, 2));
   }
 
   /* --------------------------------------------------------------- scene */
