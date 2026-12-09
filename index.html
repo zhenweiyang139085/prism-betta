@@ -101,6 +101,9 @@
     <div class="row"><span class="lbl">画面大小</span><output id="scaleOut">86%</output></div>
     <input id="scale" type="range" min="8" max="200" step="1" value="86">
 
+    <div class="row"><span class="lbl">鱼的大小</span><output id="fishOut">120%</output></div>
+    <input id="fish" type="range" min="60" max="180" step="5" value="120">
+
     <div class="row"><span class="lbl">播放速度</span><output id="speedOut">1.0×</output></div>
     <input id="speed" type="range" min="0" max="260" step="10" value="100">
 
@@ -130,6 +133,8 @@
   const mirrorBtn = document.getElementById('mirror');
   const scaleInput = document.getElementById('scale');
   const scaleOut = document.getElementById('scaleOut');
+  const fishInput = document.getElementById('fish');
+  const fishOut = document.getElementById('fishOut');
   const speedInput = document.getElementById('speed');
   const speedOut = document.getElementById('speedOut');
   const frameInput = document.getElementById('frame');
@@ -142,6 +147,7 @@
     rotation: 0,
     mirrorX: false,
     tankScale: 0.86,
+    fishScale: 1.20,
     offsetX: 0,
     offsetY: 0,
     speed: 1,
@@ -158,6 +164,7 @@
       rotation: [0, 90, 180, 270].includes(Number(v.rotation)) ? Number(v.rotation) : DEFAULTS.rotation,
       mirrorX: typeof v.mirrorX === 'boolean' ? v.mirrorX : DEFAULTS.mirrorX,
       tankScale: clamp(Number(v.tankScale) || DEFAULTS.tankScale, 0.08, 2),
+      fishScale: clamp(Number(v.fishScale) || DEFAULTS.fishScale, 0.55, 1.8),
       offsetX: clamp(Number(v.offsetX) || 0, -4000, 4000),
       offsetY: clamp(Number(v.offsetY) || 0, -4000, 4000),
       speed: clamp(Number.isFinite(Number(v.speed)) ? Number(v.speed) : DEFAULTS.speed, 0, 2.6),
@@ -186,6 +193,7 @@
   try {
     const q = new URLSearchParams(location.search);
     if (q.has('scale')) settings.tankScale = clamp(Number(q.get('scale')), 0.08, 2);
+    if (q.has('fish')) settings.fishScale = clamp(Number(q.get('fish')), 0.55, 1.8);
     if (q.has('rot') && [0, 90, 180, 270].includes(Number(q.get('rot')))) settings.rotation = Number(q.get('rot'));
     if (q.get('mirror') === '1') settings.mirrorX = true;
     if (q.get('ui') === '0') settings.panelOpen = false;
@@ -265,11 +273,55 @@
   let clock = 0;
   let frameDt = 1 / 60;
 
-  // flare pulse: a full flare every half orbit, timed to peak while the
-  // fish is broadside (t = 3 at the top, t = 12 at the bottom, ...)
-  function flareAt(t) {
-    const c = ((t % 9.0) + 9.0) % 9.0;
-    return Math.exp(-Math.pow((c - 3.0) / 0.72, 2));
+  // Swimming is not a metronome. The fish glides, slows into a short hover
+  // just after each flare, then darts away. `phase` is the integrated orbit
+  // angle so position, heading and flare stay consistent while the speed
+  // changes. Pectoral/tail beats use their own accumulated phases.
+  const motion = {
+    phase: 0.5,
+    hover: 0,
+    dart: 0,
+    speed: 1,
+    beat: 0,
+    flap: 0
+  };
+
+  function bump(t, center, width) {
+    const x = (t - center) / width;
+    return Math.exp(-x * x);
+  }
+
+  function motionAt(t) {
+    const p = ((t % PERIOD) + PERIOD) % PERIOD;
+    const hover = Math.max(bump(p, 3.6, 0.55), bump(p, 12.6, 0.55));
+    const dart = Math.max(bump(p, 5.5, 0.62), bump(p, 14.5, 0.62));
+    const speed = clamp(
+      1.04 - 0.93 * hover + 0.38 * dart + 0.05 * Math.sin(t * 0.83),
+      0.06,
+      1.6
+    );
+    return { hover, dart, speed };
+  }
+
+  // Deterministic phase for a time jump (?t=...), used once at boot.
+  function phaseFor(t) {
+    let ph = 0.5;
+    const step = 1 / 60;
+    let elapsed = 0;
+    while (elapsed < t) {
+      const dt = Math.min(step, t - elapsed);
+      const mid = elapsed + dt / 2;
+      ph += (TAU / PERIOD) * dt * motionAt(mid).speed;
+      elapsed += dt;
+    }
+    return ph;
+  }
+
+  // Flare peaks when the fish is broadside (top/bottom of the orbit) and
+  // holds through the hover, so the pause happens with the fins still open.
+  function flareAt(th) {
+    const broad = Math.abs(Math.sin(th));
+    return Math.exp(-(1 - broad) / 0.04);
   }
 
   /* --------------------------------------------------------------- scene */
@@ -526,7 +578,7 @@
     const bx = -15;
     const by = 0;
     const spread = 1.50 + 0.06 * flare;
-    const M = 110;
+    const M = 120;
 
     ctx.save();
     ctx.translate(bx, by);
@@ -535,6 +587,57 @@
 
     const tp = (a, r) => [bx - Math.cos(a) * r, by + Math.sin(a) * r];
     const Rmax = 52 + 8 * flare;
+
+    // ---- back veil: a second, slightly larger membrane with big slow lobes.
+    // It peeks past the main fan so the tail reads as layered instead of one
+    // flat fan, without thickening the bright rim.
+    const veilA = -spread - 0.05;
+    const veilB = spread + 0.05;
+    const veilR = a => tailR(a, t, flare) * 1.045 + 1.0
+      + 0.9 * Math.sin(a * 7.5 + 0.6)
+      + 0.5 * Math.sin(a * 17 - t * 1.7 + 0.3);
+    const veil = new Path2D();
+    veil.moveTo(bx, by);
+    for (let i = 0; i <= M; i++) {
+      const a = veilA + (veilB - veilA) * (i / M);
+      const p = tp(a, veilR(a));
+      veil.lineTo(p[0], p[1]);
+    }
+    veil.closePath();
+
+    const vg = ctx.createRadialGradient(bx, by, 3, bx, by, Rmax + 5);
+    vg.addColorStop(0, 'rgba(2,8,34,0)');
+    vg.addColorStop(0.55, 'rgba(3,18,70,0.40)');
+    vg.addColorStop(0.80, 'rgba(7,56,154,0.64)');
+    vg.addColorStop(0.94, 'rgba(18,100,204,0.68)');
+    vg.addColorStop(1, 'rgba(40,150,235,0.55)');
+    ctx.fillStyle = vg;
+    ctx.fill(veil);
+
+    // faint rays across the exposed veil so it reads as fin tissue, not a rim
+    for (let k = 0; k <= 22; k++) {
+      const a = veilA + (veilB - veilA) * (k / 22);
+      const q = tp(a, veilR(a) * 0.985);
+      ctx.strokeStyle = k % 2 === 0
+        ? 'rgba(4,18,64,0.30)'
+        : 'rgba(110,220,255,0.10)';
+      ctx.lineWidth = k % 2 === 0 ? 0.5 : 0.3;
+      ctx.beginPath();
+      ctx.moveTo(bx, by);
+      ctx.lineTo(q[0], q[1]);
+      ctx.stroke();
+    }
+
+    ctx.beginPath();
+    for (let i = 0; i <= M; i++) {
+      const a = veilA + (veilB - veilA) * (i / M);
+      const p = tp(a, veilR(a));
+      if (i === 0) ctx.moveTo(p[0], p[1]);
+      else ctx.lineTo(p[0], p[1]);
+    }
+    ctx.strokeStyle = 'rgba(100,215,255,0.11)';
+    ctx.lineWidth = 0.35;
+    ctx.stroke();
 
     // broad membrane
     const membrane = new Path2D();
@@ -553,58 +656,88 @@
     g.addColorStop(0.64, 'rgba(14,116,224,0.95)');
     g.addColorStop(0.82, 'rgba(30,164,246,0.94)');
     g.addColorStop(0.94, 'rgba(48,198,252,0.93)');
-    g.addColorStop(0.985, 'rgba(120,240,255,0.92)');
+    g.addColorStop(0.982, 'rgba(120,240,255,0.92)');
     g.addColorStop(1, 'rgba(190,250,255,0.9)');
     ctx.fillStyle = g;
     ctx.fill(membrane);
 
-    // broad soft pleats
-    const folds = 7;
+    // broad soft pleats, alternating wide dark valleys and narrow lit folds
+    const folds = 9;
     for (let k = 0; k < folds; k++) {
-      const a0 = -spread + (2 * spread) * (k / folds) + 0.015;
-      const a1 = -spread + (2 * spread) * ((k + 1) / folds) - 0.015;
+      const edge = 0.012;
+      const a0 = -spread + (2 * spread) * (k / folds) + edge;
+      const a1 = -spread + (2 * spread) * ((k + 1) / folds) - edge;
       const p = new Path2D();
       p.moveTo(bx, by);
-      for (let i = 0; i <= 10; i++) {
-        const a = a0 + (a1 - a0) * (i / 10);
+      for (let i = 0; i <= 12; i++) {
+        const a = a0 + (a1 - a0) * (i / 12);
         const q = tp(a, tailR(a, t, flare) * 0.995);
         p.lineTo(q[0], q[1]);
       }
       p.closePath();
       const fg = ctx.createRadialGradient(bx, by, 4, bx, by, Rmax);
-      if (k % 2 === 0) {
+      if (k % 3 === 0) {
         fg.addColorStop(0, 'rgba(2,10,44,0)');
-        fg.addColorStop(0.5, 'rgba(2,14,56,0.28)');
-        fg.addColorStop(1, 'rgba(2,8,38,0.40)');
-      } else {
+        fg.addColorStop(0.45, 'rgba(2,12,50,0.32)');
+        fg.addColorStop(0.82, 'rgba(2,8,38,0.40)');
+        fg.addColorStop(1, 'rgba(2,6,32,0.30)');
+      } else if (k % 3 === 1) {
         fg.addColorStop(0, 'rgba(150,245,255,0)');
-        fg.addColorStop(0.55, 'rgba(90,220,255,0.12)');
-        fg.addColorStop(1, 'rgba(170,250,255,0.22)');
+        fg.addColorStop(0.5, 'rgba(90,220,255,0.10)');
+        fg.addColorStop(0.86, 'rgba(150,240,255,0.18)');
+        fg.addColorStop(1, 'rgba(190,250,255,0.10)');
+      } else {
+        fg.addColorStop(0, 'rgba(2,10,44,0)');
+        fg.addColorStop(0.5, 'rgba(3,18,64,0.20)');
+        fg.addColorStop(0.88, 'rgba(4,26,84,0.32)');
+        fg.addColorStop(1, 'rgba(10,50,140,0.18)');
       }
       ctx.fillStyle = fg;
       ctx.fill(p);
     }
 
+    // inner membrane band: a fainter second layer inside the main fan
+    const band = new Path2D();
+    for (let i = 0; i <= M; i++) {
+      const a = -spread + (2 * spread) * (i / M);
+      const q = tp(a, tailR(a, t, flare) * 0.80);
+      if (i === 0) band.moveTo(q[0], q[1]);
+      else band.lineTo(q[0], q[1]);
+    }
+    for (let i = M; i >= 0; i--) {
+      const a = -spread + (2 * spread) * (i / M);
+      const q = tp(a, tailR(a, t, flare) * 0.58);
+      band.lineTo(q[0], q[1]);
+    }
+    band.closePath();
+    const bg2 = ctx.createRadialGradient(bx, by, Rmax * 0.5, bx, by, Rmax * 0.82);
+    bg2.addColorStop(0, 'rgba(120,235,255,0.02)');
+    bg2.addColorStop(0.6, 'rgba(120,235,255,0.07)');
+    bg2.addColorStop(1, 'rgba(175,248,255,0.12)');
+    ctx.fillStyle = bg2;
+    ctx.fill(band);
+
     // crease lines give the fan its pleated depth
-    const creases = 8;
+    const creases = 10;
     for (let k = 0; k < creases; k++) {
       const a = -spread + 2 * spread * ((k + 0.5) / creases);
       const rr = tailR(a, t, flare);
+      const deep = k % 3 === 0;
       const c = tp(a * 0.97, rr * 0.55);
-      const e = tp(a, rr * 0.97);
-      ctx.strokeStyle = 'rgba(2,10,45,0.22)';
-      ctx.lineWidth = 1.0;
+      const e = tp(a, rr * 0.965);
+      ctx.strokeStyle = deep ? 'rgba(2,8,38,0.32)' : 'rgba(2,10,45,0.20)';
+      ctx.lineWidth = deep ? 1.5 : 0.8;
       ctx.beginPath();
       ctx.moveTo(bx, by);
       ctx.quadraticCurveTo(c[0], c[1], e[0], e[1]);
       ctx.stroke();
 
-      const a2 = a + 0.020;
+      const a2 = a + (deep ? 0.026 : 0.016);
       const rr2 = tailR(a2, t, flare);
       const c2 = tp(a2 * 0.97, rr2 * 0.55);
-      const e2 = tp(a2, rr2 * 0.97);
-      ctx.strokeStyle = 'rgba(150,240,255,0.13)';
-      ctx.lineWidth = 0.55;
+      const e2 = tp(a2, rr2 * 0.965);
+      ctx.strokeStyle = deep ? 'rgba(160,244,255,0.17)' : 'rgba(150,240,255,0.10)';
+      ctx.lineWidth = deep ? 0.7 : 0.45;
       ctx.beginPath();
       ctx.moveTo(bx, by);
       ctx.quadraticCurveTo(c2[0], c2[1], e2[0], e2[1]);
@@ -612,15 +745,16 @@
     }
 
     // fine radial rays
-    for (let k = 0; k <= 30; k++) {
-      const a = -spread + 2 * spread * (k / 30);
+    for (let k = 0; k <= 36; k++) {
+      const a = -spread + 2 * spread * (k / 36);
       const rr = tailR(a, t, flare);
       const e = tp(a, rr * 0.965);
       const c = tp(a * 0.96, rr * 0.55);
-      ctx.strokeStyle = k % 4 === 0
-        ? 'rgba(180,245,255,0.26)'
-        : 'rgba(140,225,255,0.11)';
-      ctx.lineWidth = k % 4 === 0 ? 0.5 : 0.28;
+      const major = k % 4 === 0;
+      ctx.strokeStyle = major
+        ? 'rgba(180,245,255,0.24)'
+        : 'rgba(140,225,255,' + (0.075 + 0.025 * Math.sin(k * 1.7)).toFixed(3) + ')';
+      ctx.lineWidth = major ? 0.5 : 0.26;
       ctx.beginPath();
       ctx.moveTo(bx, by);
       ctx.quadraticCurveTo(c[0], c[1], e[0], e[1]);
@@ -631,15 +765,26 @@
     ctx.beginPath();
     for (let i = 0; i <= M; i++) {
       const a = -spread + (2 * spread) * (i / M);
-      const q = tp(a, tailR(a, t, flare) * 0.93);
+      const q = tp(a, tailR(a, t, flare) * 0.92);
       if (i === 0) ctx.moveTo(q[0], q[1]);
       else ctx.lineTo(q[0], q[1]);
     }
-    ctx.strokeStyle = 'rgba(110,225,255,0.15)';
-    ctx.lineWidth = 0.55;
+    ctx.strokeStyle = 'rgba(110,225,255,0.14)';
+    ctx.lineWidth = 0.5;
     ctx.stroke();
 
-    // bright ruffled rim
+    ctx.beginPath();
+    for (let i = 0; i <= M; i++) {
+      const a = -spread + (2 * spread) * (i / M);
+      const q = tp(a, tailR(a, t, flare) * 0.78);
+      if (i === 0) ctx.moveTo(q[0], q[1]);
+      else ctx.lineTo(q[0], q[1]);
+    }
+    ctx.strokeStyle = 'rgba(140,235,255,0.08)';
+    ctx.lineWidth = 0.4;
+    ctx.stroke();
+
+    // bright ruffled rim: keep it one thin line so it doesn't turn into a band
     ctx.beginPath();
     for (let i = 0; i <= M; i++) {
       const a = -spread + (2 * spread) * (i / M);
@@ -647,23 +792,27 @@
       if (i === 0) ctx.moveTo(q[0], q[1]);
       else ctx.lineTo(q[0], q[1]);
     }
-    ctx.strokeStyle = 'rgba(150,245,255,' + (0.34 + 0.22 * flare).toFixed(3) + ')';
-    ctx.lineWidth = 0.8;
+    ctx.strokeStyle = 'rgba(150,245,255,' + (0.30 + 0.18 * flare).toFixed(3) + ')';
+    ctx.lineWidth = 0.7;
     ctx.stroke();
 
-    // small frill points along the rim
-    const teeth = 22;
+    // small frill points along the rim, alternating long and short
+    const teeth = 30;
     for (let k = 0; k < teeth; k++) {
       const a = -spread + 2 * spread * ((k + 0.5) / teeth);
       const rr = tailR(a, t, flare);
-      const p0 = tp(a - 0.026, rr * 0.985);
-      const p1 = tp(a, rr + (1.8 + 1.6 * flare) * (0.6 + 0.4 * Math.sin(k * 2.3 + t)));
-      const p2 = tp(a + 0.026, rr * 0.985);
+      const swingK = 0.65 + 0.35 * Math.sin(k * 2.3 + t);
+      const len = (k % 2 === 0 ? 1.0 : 0.45) * (1.8 + 1.6 * flare) * swingK;
+      const p0 = tp(a - 0.023, rr * 0.983);
+      const p1 = tp(a, rr + len);
+      const p2 = tp(a + 0.023, rr * 0.983);
       ctx.beginPath();
       ctx.moveTo(p0[0], p0[1]);
       ctx.quadraticCurveTo(p1[0], p1[1], p2[0], p2[1]);
-      ctx.strokeStyle = 'rgba(170,246,255,0.32)';
-      ctx.lineWidth = 0.45;
+      ctx.strokeStyle = k % 2 === 0
+        ? 'rgba(175,247,255,0.30)'
+        : 'rgba(130,225,255,0.20)';
+      ctx.lineWidth = 0.4;
       ctx.stroke();
     }
 
@@ -719,69 +868,68 @@
 
   function drawDorsal(t, flare) {
     const lift = 1 + 0.10 * flare;
-    const sway = Math.sin(t * 1.8) * 1.4;
     const yy = y => -7 + (y + 7) * lift;
 
-    const path = new Path2D();
-    path.moveTo(8, -7);
-    path.bezierCurveTo(8, yy(-16), 6.5, yy(-27), 3, yy(-33));
-    path.bezierCurveTo(1.5, yy(-37), 1.0, yy(-40), 0, yy(-42));
-    path.quadraticCurveTo(-1.5, yy(-45) + sway, -3, yy(-41));
-    path.bezierCurveTo(-3.8, yy(-47), -4.6, yy(-51) + sway, -6.5, yy(-50));
-    path.quadraticCurveTo(-8.5, yy(-48), -9.5, yy(-43) + sway);
-    path.quadraticCurveTo(-11, yy(-41), -13, yy(-40));
-    path.quadraticCurveTo(-16, yy(-37), -18, yy(-30));
-    path.quadraticCurveTo(-20, yy(-22), -20, yy(-16));
-    path.quadraticCurveTo(-20, yy(-10), -18, -7);
-    path.lineTo(8, -7);
-    path.closePath();
+    // Rounded, multi-peaked sail: three soft peaks with two shallow notches,
+    // instead of the old single tall shark-fin spike.
+    const sail = new Path2D();
+    sail.moveTo(8, -7);
+    sail.bezierCurveTo(7.8, yy(-17), 7.0, yy(-27), 5.0, yy(-34.5));
+    // first, widest lobe
+    sail.bezierCurveTo(4.5, yy(-39.5), 3.6, yy(-43.5), 2.4, yy(-44.0));
+    sail.bezierCurveTo(1.2, yy(-44.4), 0.2, yy(-42.6), -0.2, yy(-40.2));
+    sail.quadraticCurveTo(-0.5, yy(-38.8), -1.0, yy(-38.4));
+    // second lobe, slightly lower
+    sail.bezierCurveTo(-1.5, yy(-40.8), -2.2, yy(-43.0), -3.0, yy(-43.3));
+    sail.bezierCurveTo(-3.9, yy(-43.7), -4.8, yy(-41.6), -5.2, yy(-39.6));
+    sail.quadraticCurveTo(-5.5, yy(-38.8), -6.0, yy(-38.4));
+    // third, smaller lobe
+    sail.bezierCurveTo(-6.6, yy(-40.4), -7.1, yy(-42.0), -7.9, yy(-42.2));
+    sail.bezierCurveTo(-8.7, yy(-42.4), -9.5, yy(-40.8), -10.0, yy(-38.8));
+    // long rear slope down to the body
+    sail.bezierCurveTo(-11.8, yy(-36.2), -13.6, yy(-32.6), -15.2, yy(-28.0));
+    sail.quadraticCurveTo(-17.4, yy(-22.5), -18.0, yy(-16.5));
+    sail.quadraticCurveTo(-18.6, yy(-10.2), -18, -7);
+    sail.closePath();
 
-    const g = ctx.createLinearGradient(0, -7, 0, yy(-52));
+    const g = ctx.createLinearGradient(0, -7, 0, yy(-42));
     g.addColorStop(0, 'rgba(3,14,50,0.97)');
-    g.addColorStop(0.32, 'rgba(6,45,140,0.96)');
-    g.addColorStop(0.58, 'rgba(12,90,210,0.95)');
-    g.addColorStop(0.82, 'rgba(30,160,250,0.94)');
+    g.addColorStop(0.30, 'rgba(6,45,140,0.96)');
+    g.addColorStop(0.56, 'rgba(12,90,210,0.95)');
+    g.addColorStop(0.80, 'rgba(30,160,250,0.94)');
     g.addColorStop(1, 'rgba(150,244,255,0.92)');
     ctx.fillStyle = g;
-    ctx.fill(path);
+    ctx.fill(sail);
 
-    // soft folds
-    softFold(4, -8, 2, yy(-35), 6.5, 0.09);
-    softFold(-1, -8, -4, yy(-46), 7.5, 0.12);
-    softFold(-8, -8, -11, yy(-42), 6.5, 0.09);
-    softFold(-14, -8, -17, yy(-30), 5.5, 0.07);
-    // a shadow fold between the peaks
-    softFold(-5, -8, -9, yy(-42), 6.0, 0.035);
+    // soft folds follow each lobe; the notch shadows keep the peaks apart
+    softFold(4.2, -8, 2.2, yy(-42.0), 7.2, 0.10);
+    softFold(-0.6, -8, -1.0, yy(-38.6), 4.4, 0.030);
+    softFold(-2.6, -8, -3.1, yy(-41.4), 6.2, 0.10);
+    softFold(-5.6, -8, -6.0, yy(-38.6), 4.2, 0.030);
+    softFold(-7.4, -8, -8.0, yy(-40.4), 5.6, 0.09);
+    softFold(-13.0, -8, -16.0, yy(-28.0), 5.5, 0.07);
 
     // rays
     const crest = [
-      [6, yy(-24)], [2, yy(-34)], [-1, yy(-42)], [-4, yy(-48)],
-      [-7, yy(-49)], [-10, yy(-45)], [-13, yy(-41)], [-16, yy(-34)],
-      [-18.5, yy(-24)], [-19.5, yy(-17)]
+      [6.4, yy(-25)], [4.8, yy(-33.5)], [3.3, yy(-40)],
+      [1.8, yy(-43.8)], [0.2, yy(-41)], [-1.6, yy(-40)],
+      [-3.0, yy(-42.8)], [-5.2, yy(-40)], [-7.0, yy(-40.8)],
+      [-8.6, yy(-41.2)], [-10.6, yy(-37.6)], [-12.6, yy(-33.5)],
+      [-15.0, yy(-27)], [-17.3, yy(-20)]
     ];
     ctx.strokeStyle = 'rgba(160,238,255,0.16)';
     ctx.lineWidth = 0.3;
     for (let i = 0; i < crest.length; i++) {
       ctx.beginPath();
-      ctx.moveTo(2, -7);
+      ctx.moveTo(1, -7);
       ctx.lineTo(crest[i][0], crest[i][1]);
       ctx.stroke();
     }
 
-    // bright crest rim
-    ctx.beginPath();
-    ctx.moveTo(3, yy(-33));
-    ctx.bezierCurveTo(1.5, yy(-37), 1.0, yy(-40), 0, yy(-42));
-    ctx.quadraticCurveTo(-1.5, yy(-45) + sway, -3, yy(-41));
-    ctx.bezierCurveTo(-3.8, yy(-47), -4.6, yy(-51) + sway, -6.5, yy(-50));
-    ctx.quadraticCurveTo(-8.5, yy(-48), -9.5, yy(-43) + sway);
-    ctx.quadraticCurveTo(-11, yy(-41), -13, yy(-40));
-    ctx.quadraticCurveTo(-16, yy(-37), -18, yy(-30));
-    ctx.quadraticCurveTo(-20, yy(-22), -20, yy(-16));
-    ctx.quadraticCurveTo(-20, yy(-10), -18, -7);
-    ctx.strokeStyle = 'rgba(160,246,255,' + (0.38 + 0.2 * flare).toFixed(3) + ')';
-    ctx.lineWidth = 0.9;
-    ctx.stroke();
+    // bright crest rim along the whole rounded silhouette
+    ctx.strokeStyle = 'rgba(160,246,255,' + (0.36 + 0.2 * flare).toFixed(3) + ')';
+    ctx.lineWidth = 0.85;
+    ctx.stroke(sail);
   }
 
   // ---- anal curtain -------------------------------------------------------
@@ -847,13 +995,13 @@
     ctx.stroke();
   }
 
-  function drawPectoral(t, flare) {
-    const flap = Math.sin(t * 5.6) * 0.10;
+  function drawPectoral(t, flare, hover) {
+    const flap = Math.sin(motion.flap) * (0.075 + 0.05 * hover);
     ctx.save();
     ctx.translate(10.0, 3.0);
     ctx.rotate(0.42 + flap);
     const sc = 1 + 0.12 * flare;
-    const ry = 8.8 * sc * (0.92 + 0.10 * Math.sin(t * 5.6 + 1.0));
+    const ry = 8.8 * sc * (0.92 + 0.10 * Math.sin(motion.flap + 1.0));
 
     ctx.beginPath();
     ctx.moveTo(0, 0);
@@ -1034,9 +1182,18 @@
   }
 
   function drawFish(t) {
-    const th = 0.5 + t * TAU / PERIOD;
-    const x = 120 + Math.cos(th) * RX;
-    const y = 117 - Math.sin(th) * RY;
+    const st = motion;
+    const th = st.phase;
+    const hover = st.hover;
+
+    // Orbit position plus a little living drift; while hovering the fish
+    // bobs and makes tiny corrective moves instead of freezing solid.
+    const x = 120 + Math.cos(th) * RX
+      + Math.sin(t * 0.61 + 0.4) * 0.45
+      + Math.sin(t * 2.6 + 0.9) * 0.7 * hover;
+    const y = 117 - Math.sin(th) * RY
+      + Math.cos(t * 0.47) * 0.5
+      + Math.cos(t * 2.2 + 0.7) * 1.6 * hover;
 
     // Side view: the fish is mirrored horizontally when it swims left,
     // so its back always stays up instead of flipping upside down.
@@ -1055,12 +1212,13 @@
     while (d < -Math.PI) d += TAU;
     const turn = clamp(d / e, -1.6, 1.6);
 
-    const flare = flareAt(t);
+    const flare = flareAt(th);
 
-    // aura
+    // aura follows the fish size
+    const fs = settings.fishScale / FISH_S;
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
-    const ar = 58 + 12 * flare;
+    const ar = (58 + 12 * flare) * fs;
     const ag = ctx.createRadialGradient(x, y, 2, x, y, ar);
     ag.addColorStop(0, 'rgba(60,200,255,' + (0.17 + 0.14 * flare).toFixed(3) + ')');
     ag.addColorStop(0.45, 'rgba(40,90,255,0.08)');
@@ -1073,17 +1231,27 @@
 
     ctx.save();
     ctx.translate(x, y);
-    ctx.rotate(beta + Math.sin(t * 1.5) * 0.022);
-    ctx.scale(m * FISH_S, FISH_S);
+    // a slow body roll, stronger while hovering, keeps the pose alive
+    const roll = Math.sin(t * 1.5) * 0.02
+      + Math.sin(t * 0.9 + 0.6) * 0.012
+      + Math.sin(t * 1.4 + 0.3) * 0.028 * hover;
+    ctx.rotate(beta + roll);
+    ctx.scale(m * settings.fishScale, settings.fishScale);
 
-    const swing = 0.10 * Math.sin(t * 2.1) + 0.045 * Math.sin(t * 3.7 + 1.1) + clamp(turn * 0.05, -0.11, 0.11);
+    // tail beats faster and wider when moving, softer during a hover, and
+    // gets a quick flick just after the pause when the dart starts
+    const activity = clamp(st.speed * 0.8 + st.dart * 0.45, 0, 1.5);
+    const swing = (0.075 + 0.033 * activity) * Math.sin(st.beat)
+      + 0.030 * Math.sin(st.beat * 1.63 + 1.1)
+      + 0.014 * Math.max(0, st.dart - 0.2) * Math.sin(t * 7.7 + 0.4)
+      + clamp(turn * 0.05, -0.11, 0.11);
 
     drawTail(t, flare, swing);
     drawDorsal(t, flare);
     drawAnal(t, flare);
     drawBody(t, flare);
     drawGill();
-    drawPectoral(t, flare);
+    drawPectoral(t, flare, hover);
     drawFace();
 
     ctx.restore();
@@ -1178,6 +1346,14 @@
     time += adt;
     clock += adt;
 
+    const ms = motionAt(time);
+    motion.phase += (TAU / PERIOD) * adt * ms.speed;
+    motion.hover = ms.hover;
+    motion.dart = ms.dart;
+    motion.speed = ms.speed;
+    motion.beat += adt * (1.45 + 0.75 * ms.speed + 0.55 * ms.dart);
+    motion.flap += adt * (5.6 + 2.2 * ms.hover + 1.8 * ms.dart);
+
     updateAmbient(adt);
     updateBursts(adt);
     render();
@@ -1215,6 +1391,10 @@
     const sc = Math.round(settings.tankScale * 100);
     scaleInput.value = String(sc);
     scaleOut.value = sc + '%';
+
+    const fsc = Math.round(settings.fishScale * 100);
+    fishInput.value = String(fsc);
+    fishOut.value = fsc + '%';
 
     const sp = Math.round(settings.speed * 100);
     speedInput.value = String(sp);
@@ -1257,6 +1437,12 @@
     scaleOut.value = scaleInput.value + '%';
   });
   scaleInput.addEventListener('change', persist);
+
+  fishInput.addEventListener('input', () => {
+    settings.fishScale = Number(fishInput.value) / 100;
+    fishOut.value = fishInput.value + '%';
+  });
+  fishInput.addEventListener('change', persist);
 
   speedInput.addEventListener('input', () => {
     settings.speed = Number(speedInput.value) / 100;
@@ -1337,6 +1523,13 @@
       frozenAt = Math.max(0, Number(q.get('t')) || 0);
       time = frozenAt;
       clock = frozenAt;
+      motion.phase = phaseFor(frozenAt);
+      const ms = motionAt(frozenAt);
+      motion.hover = ms.hover;
+      motion.dart = ms.dart;
+      motion.speed = ms.speed;
+      motion.beat = frozenAt * 2.2;
+      motion.flap = frozenAt * 5.6;
     }
   } catch (e) { /* ignore */ }
 
